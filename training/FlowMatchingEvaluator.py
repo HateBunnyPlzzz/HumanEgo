@@ -312,7 +312,11 @@ def run_teacher_forced_vis(
         K_cam[1, :] *= scale_y   # fy, cy
 
         # Build Inputs using DataLoader components
+        # _load_image_tensor now returns a uint8 CHW image (transfer optimization);
+        # normalize to float [0,1] before the model, matching the train/eval loops.
         x_rgb = dummy_ds._load_image_tensor(d_t, 0).unsqueeze(0).to(device)
+        if x_rgb.dtype == torch.uint8:
+            x_rgb = x_rgb.float() / 255.0
         T_w2ref = dummy_ds._get_T_w2ref(d_t)
         state_np, pcd_np, ict_mask_np = dummy_ds._build_ict(d_t, T_w2ref) 
 

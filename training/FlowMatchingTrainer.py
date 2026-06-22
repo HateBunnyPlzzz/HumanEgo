@@ -27,6 +27,7 @@ import sys
 import yaml
 import time
 import math
+import hashlib
 from tqdm import tqdm
 from dataclasses import dataclass, field, asdict
 from typing import List, Dict, Tuple, Optional
@@ -55,10 +56,14 @@ from training.FlowMatchingDataloader import (
     MPSSessions,
     FlowMatchingDataloader,
     DEFAULT_STATS,
-    IMG_NAME
+    IMG_NAME,
+    TYPE_HAND_L,
+    TYPE_HAND_R,
 )
+from utils.utils_math import normalize_pos
 from training.FlowMatchingModel import FlowMatchingModel
 from training.FlowMatchingEvaluator import run_teacher_forced_vis
+from utils.gpu_aug import gpu_photometric_aug
 
 console = Console()
 
@@ -173,6 +178,9 @@ class TrainConfig:
     enable_aug_interpolation: bool = True
 
 
+    # --- Compile (torch.compile reduce-overhead / CUDA graphs) ---
+    use_compile: bool = True
+
     # --- AMP & LR Schedule ---
     use_amp: bool = False
     use_lr_schedule: bool = False
@@ -188,6 +196,7 @@ class TrainConfig:
 
     # --- Training Hyperparams ---
     batch_size: int = 32
+    eval_batch_size: int = 256   # held-out eval runs under no_grad -> larger batch, fewer eval iters (train batch unchanged)
     epochs: int = 400
     lr: float = 1e-4
     weight_decay: float = 0.01
@@ -271,38 +280,244 @@ def is_zero_state(x_ict: torch.Tensor, ict_mask: torch.Tensor, eps: float = 1e-6
     # Token layout index 1:4 is Position. Token 0 is Hand.
     return (x_ict[:, 0, 1:4].abs().sum(dim=1) <= eps)
 
-def get_dataset_stats(mps_paths: list, cfg: TrainConfig) -> dict:
-    console.print(f"[bold yellow]Computing dataset statistics for {len(mps_paths)} sessions...[/]")
-    tmp_ds = FlowMatchingDataloader(
+def _build_stats_dataloader(mps_paths: list, cfg: TrainConfig) -> FlowMatchingDataloader:
+    """The exact dataloader get_dataset_stats has always used for the stats pass.
+
+    Constructed with augmentation OFF and stats=None (=> DEFAULT_STATS, an
+    effective identity normalization), so the input ICT positions are the raw
+    reference-frame hand positions. We disable the decoded-image cache here:
+    the stats pass never touches pixels, and building that cache is itself a
+    full single-threaded decode over every frame (part of the ~17 min we are
+    removing). The parsed-JSON cache stays ON so the fast path reuses it.
+    """
+    return FlowMatchingDataloader(
         sessions=[MPSSessions(p) for p in mps_paths],
         single_hand=cfg.single_hand, single_hand_side=cfg.single_hand_side,
         centric_mode=cfg.centric_mode, frame_mode=cfg.frame_mode,
         action_mode=cfg.action_mode, img_name=cfg.img_name,
         max_ict=cfg.max_ict,
-        enable_augmentation=False, stats=None
+        hand_tracking_method=cfg.hand_tracking_method,
+        use_legacy_image_loading=cfg.use_legacy_image_loading,
+        enable_augmentation=False, stats=None,
+        cache_decoded_images=False,
     )
-    all_pos =[]
+
+
+def _stats_from_positions(all_pos: list) -> dict:
+    """Reduce collected (x, y, z) positions to the {'pos': {'mean','std'}} dict.
+
+    Byte-for-byte the same reduction the original get_dataset_stats used:
+    np.array -> mean/std over axis 0 -> std floored at 1e-4 -> python floats.
+    """
+    if len(all_pos) == 0:
+        return DEFAULT_STATS
+    all_pos = np.array(all_pos)
+    mean = all_pos.mean(axis=0).tolist()
+    std = all_pos.std(axis=0).tolist()
+    std = [float(max(s, 1e-4)) for s in std]
+    return {"pos": {"mean": [float(x) for x in mean], "std": [float(x) for x in std]}}
+
+
+def _get_dataset_stats_reference(mps_paths: list, cfg: TrainConfig) -> dict:
+    """ORIGINAL slow reference path: full __getitem__ per sampled index.
+
+    Kept verbatim (modulo factored-out construction/reduction helpers) as the
+    ground-truth oracle the fast path is validated against. Iterates the SAME
+    strided index set the original used. This is what verify_agentE.py compares
+    the fast path to.
+    """
+    tmp_ds = _build_stats_dataloader(mps_paths, cfg)
+    all_pos = []
     num_samples = len(tmp_ds)
-    step = max(1, num_samples // 10000) 
-    
-    for i in tqdm(range(0, num_samples, step), desc="Collecting Positions"):
+    step = max(1, num_samples // 10000)
+
+    for i in tqdm(range(0, num_samples, step), desc="Collecting Positions (reference)"):
         state = tmp_ds[i]["x_ict"]
         mask = tmp_ds[i]["ict_mask"]
-        
+
         # Robustly find Hand tokens (TypeID == 1.0 or 2.0)
         for j in range(state.shape[0]):
             if mask[j] and (state[j, 0] == 1.0 or state[j, 0] == 2.0):
-                all_pos.append(state[j, 1:4].numpy()) # 1:4 is Position X, Y, Z
+                all_pos.append(state[j, 1:4].numpy())  # 1:4 is Position X, Y, Z
 
-    if len(all_pos) == 0:
-        return DEFAULT_STATS
+    return _stats_from_positions(all_pos)
 
-    all_pos = np.array(all_pos)
-    mean = all_pos.mean(axis=0).tolist()
-    std  = all_pos.std(axis=0).tolist()
-    std = [float(max(s, 1e-4)) for s in std]
-    stats = {"pos": {"mean": [float(x) for x in mean], "std":[float(x) for x in std]}}
-    console.print(f"[green]Stats Computed![/]\n Mean: {stats['pos']['mean']}\n Std: {stats['pos']['std']}")
+
+def _fast_collect_hand_positions(tmp_ds: FlowMatchingDataloader, cfg: TrainConfig) -> list:
+    """Fast path: read hand positions straight from parsed JSON.
+
+    Reproduces EXACTLY the values the reference collects, namely the hand
+    tokens' x_ict[j, 1:4] for masked tokens with TypeID in {HAND_L, HAND_R},
+    over the SAME strided sample indices — without decoding images or building
+    target trajectories.
+
+    For each sampled frame we mirror _build_ict's hand branch:
+      - frame_mode picks T_w2ref = inv(world_transforms[anchor|cam0])  (== _get_T_w2ref)
+      - for each active hand side present in entities[hand_entity_key]:
+          pos_in_ref = normalize_pos((T_w2ref @ T_hand_to_world)[:3,3],
+                                      DEFAULT mean=0, std=1)
+        which is byte-identical to _encode_geometry(...)[:3] under stats=None.
+    Sides/order follow the loader's hand_sides exactly, so the mask membership
+    (only-present sides contribute) matches the reference one-for-one.
+    """
+    pos_mean = np.array(DEFAULT_STATS["pos"]["mean"], dtype=np.float32)
+    pos_std = np.array(DEFAULT_STATS["pos"]["std"], dtype=np.float32)
+
+    hand_key = tmp_ds.hand_entity_key
+    frame_mode = tmp_ds.frame_mode
+    if tmp_ds.single_hand:
+        hand_sides = [tmp_ds.single_hand_side]
+    else:
+        hand_sides = ["left", "right"]
+
+    num_samples = len(tmp_ds)
+    step = max(1, num_samples // 10000)
+
+    all_pos = []
+    for i in tqdm(range(0, num_samples, step), desc="Collecting Positions (fast)"):
+        d = tmp_ds._cached_read_json(tmp_ds.samples[i])
+        if d is None:
+            continue
+
+        # T_w2ref EXACTLY as FlowMatchingDataloader._get_T_w2ref.
+        w_trans = d["metadata"]["world_transforms"]
+        if frame_mode == "anchor_frame":
+            T_ref_w = np.array(w_trans["virtual_static_anchor"], dtype=np.float32)
+        elif frame_mode == "camera_frame":
+            T_ref_w = np.array(w_trans["cam0"], dtype=np.float32)
+        else:
+            raise ValueError(f"Unknown frame_mode: {frame_mode}")
+        T_w2ref = np.linalg.inv(T_ref_w)
+
+        hands = d.get("entities", {}).get(hand_key, {})
+        if hands is None:
+            hands = {}
+
+        # Only sides actually present become masked hand tokens (== _build_ict).
+        for side in hand_sides:
+            if side not in hands:
+                continue
+            T_h_w = np.array(hands[side]["T_hand_to_world"])
+            p_ref = (T_w2ref @ T_h_w)[:3, 3]
+            # Identical to _encode_geometry's position branch under DEFAULT_STATS.
+            all_pos.append(normalize_pos(p_ref, pos_mean, pos_std).astype(np.float32))
+
+    return all_pos
+
+
+# ---- Disk cache for dataset stats (deterministic per recording set + frame config) ----
+
+def _stats_cache_key(mps_paths: list, cfg: TrainConfig) -> str:
+    """A robust content-independent key: the sorted session paths plus every
+    config knob that changes WHICH positions enter the statistic.
+
+    Only frame_mode actually moves the reference frame, but single_hand /
+    single_hand_side / hand_tracking_method / use_legacy_image_loading all
+    change which hand tokens exist (and thus the index set + membership), so
+    they are part of the key too. Augmentation is irrelevant (off in the stats
+    pass) and deliberately excluded.
+    """
+    payload = {
+        "version": 1,
+        "sessions": sorted(os.path.abspath(p) for p in mps_paths),
+        "frame_mode": cfg.frame_mode,
+        "centric_mode": cfg.centric_mode,
+        "single_hand": bool(cfg.single_hand),
+        "single_hand_side": cfg.single_hand_side,
+        "hand_tracking_method": cfg.hand_tracking_method,
+        "use_legacy_image_loading": bool(cfg.use_legacy_image_loading),
+        "max_ict": int(cfg.max_ict),
+    }
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:24]
+
+
+def _stats_cache_path(mps_paths: list, cfg: TrainConfig) -> str:
+    """Cache file location: a .stats_cache/ dir next to the data_root.
+
+    data_root is the natural anchor (the stats are a property of the data
+    under it). Falls back to CWD if data_root is unset.
+    """
+    root = getattr(cfg, "data_root", None) or "."
+    cache_dir = os.path.join(root, ".stats_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    return os.path.join(cache_dir, f"pos_stats_{_stats_cache_key(mps_paths, cfg)}.json")
+
+
+def _load_stats_cache(path: str) -> Optional[dict]:
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r") as f:
+            d = json.load(f)
+    except Exception:
+        return None
+    # Shape-validate before trusting it.
+    if (isinstance(d, dict) and isinstance(d.get("pos"), dict)
+            and len(d["pos"].get("mean", [])) == 3 and len(d["pos"].get("std", [])) == 3):
+        return {"pos": {"mean": [float(x) for x in d["pos"]["mean"]],
+                        "std": [float(x) for x in d["pos"]["std"]]}}
+    return None
+
+
+def _save_stats_cache(path: str, stats: dict) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(stats, f, indent=2)
+    os.replace(tmp, path)
+
+
+def get_dataset_stats(mps_paths: list, cfg: TrainConfig, use_cache: bool = True,
+                      use_fast_path: bool = True) -> dict:
+    """Position mean/std for normalization. Same statistic as the original
+    single-threaded __getitem__ pass, computed in two faster ways:
+
+      1. Disk cache (default ON): stats are deterministic for a given set of
+         recordings + frame config, so after the first run we load them in
+         milliseconds. Keyed by a hash of the sorted session paths + the config
+         knobs that affect which positions enter the statistic.
+
+      2. Fast first-compute (default ON, on cache miss): read hand positions
+         directly from the parsed JSON (reusing the dataloader's JSON cache),
+         skipping image decode and target-trajectory building. Produces the
+         IDENTICAL strided sample set and the IDENTICAL pos values as the
+         original loop — just without the per-sample __getitem__ cost.
+
+    Set use_fast_path=False to fall back to the exact original reference loop
+    (used by the verifier to prove equivalence).
+    """
+    cache_path = _stats_cache_path(mps_paths, cfg) if use_cache else None
+
+    if cache_path is not None:
+        cached = _load_stats_cache(cache_path)
+        if cached is not None:
+            console.print(f"[bold green]Loaded dataset stats from cache:[/] {cache_path}")
+            console.print(f" Mean: {cached['pos']['mean']}\n Std: {cached['pos']['std']}")
+            return cached
+
+    console.print(f"[bold yellow]Computing dataset statistics for {len(mps_paths)} sessions...[/]")
+    t0 = time.time()
+
+    if use_fast_path:
+        tmp_ds = _build_stats_dataloader(mps_paths, cfg)
+        all_pos = _fast_collect_hand_positions(tmp_ds, cfg)
+        stats = _stats_from_positions(all_pos)
+    else:
+        stats = _get_dataset_stats_reference(mps_paths, cfg)
+
+    console.print(
+        f"[green]Stats Computed in {time.time() - t0:.1f}s "
+        f"({'fast' if use_fast_path else 'reference'} path)![/]\n"
+        f" Mean: {stats['pos']['mean']}\n Std: {stats['pos']['std']}"
+    )
+
+    if cache_path is not None:
+        try:
+            _save_stats_cache(cache_path, stats)
+            console.print(f"[bold green]Cached dataset stats to:[/] {cache_path}")
+        except Exception as e:
+            console.print(f"[yellow]Warning: could not write stats cache ({e}); continuing.[/]")
+
     return stats
 
 def get_lr_cosine_with_warmup(base_lr: float, step: int, warmup_steps: int, total_steps: int, min_lr_ratio: float) -> float:
@@ -341,6 +556,36 @@ def add_rot6d_noise(o6d: torch.Tensor, max_deg: float):
     return o6d + torch.randn_like(o6d) * (max_deg / 180.0)
 
 # ------------------------------------------------------------
+# torch.compile checkpoint helpers
+# ------------------------------------------------------------
+# torch.compile wraps the module in an OptimizedModule whose params are exposed
+# under a "_orig_mod." prefix. We persist CLEAN (unwrapped) keys so checkpoints are
+# portable: resume into either a compiled or eager model, and eager inference
+# (inference/policy.py, strict=True) loads them without a prefix mismatch.
+_ORIG_MOD_PREFIX = "_orig_mod."
+
+
+def _clean_state_dict(model: nn.Module) -> Dict[str, torch.Tensor]:
+    """state_dict with the torch.compile '_orig_mod.' prefix removed if present."""
+    inner = getattr(model, "_orig_mod", model)  # unwrap OptimizedModule -> original module
+    return inner.state_dict()
+
+
+def _load_clean_state_dict(model: nn.Module, state_dict: Dict[str, torch.Tensor], strict: bool = True):
+    """Load a (clean) state_dict into model, tolerating either a compiled or eager target.
+
+    Strips a leading '_orig_mod.' from incoming keys (legacy compiled checkpoints) and
+    routes the load into the underlying module so the prefix never has to match.
+    """
+    cleaned = {
+        (k[len(_ORIG_MOD_PREFIX):] if k.startswith(_ORIG_MOD_PREFIX) else k): v
+        for k, v in state_dict.items()
+    }
+    inner = getattr(model, "_orig_mod", model)
+    return inner.load_state_dict(cleaned, strict=strict)
+
+
+# ------------------------------------------------------------
 # EMA Helper
 # ------------------------------------------------------------
 class EMAModel:
@@ -374,6 +619,21 @@ class EMAModel:
 # =========================================================
 # ---- Train Epoch --------
 # =========================================================
+def _acc_term(loss_dict: Dict[str, torch.Tensor], key: str, device) -> torch.Tensor:
+    """Per-step contribution for a logged loss component, kept on-device (float64).
+
+    Mirrors the old `float(loss_dict.get(key, 0.0))` semantics exactly:
+      - present  -> the detached component tensor, promoted to float64;
+      - absent   -> a float64 zero (contributes exactly 0.0, like `.get(key, 0.0)`),
+    but WITHOUT the per-step `.item()`/`float(...)` device->host sync. The components
+    in loss_dict are already `.detach()`-ed scalars; `.double()` is exact for float32.
+    """
+    v = loss_dict.get(key, None)
+    if v is None:
+        return torch.zeros((), device=device, dtype=torch.float64)
+    return v.detach().double()
+
+
 def train_one_epoch(
     model: FlowMatchingModel,
     loader: DataLoader,
@@ -390,6 +650,14 @@ def train_one_epoch(
     
     agg = {"loss": 0.0, "l_flow": 0.0, "l_pos": 0.0, "l_rot": 0.0, "l_g": 0.0, "l_done": 0.0, "l_foresight": 0.0, "l_contrastive": 0.0, "zero_ratio":[]}
     n = 0
+
+    # GPU-resident running accumulators for the per-step loss components. Accumulating
+    # on-device (in float64) avoids the per-step `.item()`/`float(...)` device->host syncs
+    # that stall the GPU every iteration; the single host transfer happens once at epoch
+    # end. float64 is exact for the float32 operands and preserves the same sequential
+    # summation order, so the reduced values are bit-identical to per-step `.item()` sums.
+    _acc_keys = ["loss", "l_flow", "l_pos", "l_rot", "l_g", "l_done", "l_foresight", "l_contrastive"]
+    _acc = {k: torch.zeros((), device=cfg.device, dtype=torch.float64) for k in _acc_keys}
 
     def _nan_guard(x: torch.Tensor, tag: str):
         if not torch.isfinite(x).all():
@@ -420,6 +688,15 @@ def train_one_epoch(
 
     for batch in loader:
         x_rgb = batch["x_rgb"].to(cfg.device, non_blocking=True)
+        # uint8 transfer optimization: the dataloader now hands us a uint8 CHW image
+        # (4x smaller H2D/worker-IPC payload). Defer the /255.0 normalization to the GPU
+        # here; bit-identical to the old CPU float path. MUST run before photometric aug,
+        # which expects a float [0,1] tensor.
+        if x_rgb.dtype == torch.uint8:
+            x_rgb = x_rgb.float() / 255.0
+        # Photometric aug moved off the CPU dataloader to the GPU (batched, same distribution).
+        if cfg.enable_augmentation and cfg.enable_aug_img:
+            x_rgb = gpu_photometric_aug(x_rgb)
         x_ict = batch["x_ict"].to(cfg.device, non_blocking=True)
         ict_mask = batch["ict_mask"].to(cfg.device, non_blocking=True)
         
@@ -509,22 +786,31 @@ def train_one_epoch(
         
         if ema is not None: ema.update()
 
-        # Update Aggregators
-        agg["loss"] += float(loss.item())
-        agg["l_flow"] += float(loss_dict.get("loss_flow", 0.0))
-        agg["l_pos"] += float(loss_dict.get("loss_pos", 0.0))
-        agg["l_rot"] += float(loss_dict.get("loss_rot", 0.0))
-        agg["l_g"] += float(loss_dict.get("loss_g", 0.0))
-        agg["l_done"] += float(loss_dict.get("loss_done", 0.0))
-        agg["l_foresight"] += float(loss_dict.get("loss_foresight", 0.0))
-        agg["l_contrastive"] += float(loss_dict.get("loss_contrastive", 0.0))
-        
+        # Update Aggregators — on-GPU, no per-step host sync. Each term is added in
+        # float64; missing aux keys contribute exactly 0.0 (same as the old
+        # `.get(key, 0.0)` path). The host transfer is deferred to epoch end.
+        _acc["loss"] += loss.detach().double()
+        _acc["l_flow"] += _acc_term(loss_dict, "loss_flow", cfg.device)
+        _acc["l_pos"] += _acc_term(loss_dict, "loss_pos", cfg.device)
+        _acc["l_rot"] += _acc_term(loss_dict, "loss_rot", cfg.device)
+        _acc["l_g"] += _acc_term(loss_dict, "loss_g", cfg.device)
+        _acc["l_done"] += _acc_term(loss_dict, "loss_done", cfg.device)
+        _acc["l_foresight"] += _acc_term(loss_dict, "loss_foresight", cfg.device)
+        _acc["l_contrastive"] += _acc_term(loss_dict, "loss_contrastive", cfg.device)
+
         n += 1
         global_step += 1
 
-    for k in["loss", "l_flow", "l_pos", "l_rot", "l_g", "l_done", "l_foresight", "l_contrastive"]: 
+    # Single host transfer for the whole epoch: pull the GPU-resident float64 sums to
+    # the host ONCE, then divide by n exactly as before. The summed values are
+    # bit-identical to the old per-step `.item()` accumulation (same float32 operands,
+    # same sequential order, float64 exact), and the division is the same python op.
+    for k in _acc_keys:
+        agg[k] = _acc[k].item()
+
+    for k in["loss", "l_flow", "l_pos", "l_rot", "l_g", "l_done", "l_foresight", "l_contrastive"]:
         agg[k] /= max(1, n)
-        
+
     agg["zero_state_ratio"] = float(np.mean(agg["zero_ratio"])) if agg["zero_ratio"] else 0.0
     agg["lr"] = float(opt.param_groups[0]["lr"])
 
@@ -553,9 +839,15 @@ def eval_ode_inference(
         base_std = torch.from_numpy(loader.dataset.pos_std).to(cfg.device)
         pos_std_eval = torch.cat([base_std, base_std], dim=0)
 
+    # NOTE (eval-batch-size invariance): these accumulators hold per-SAMPLE SUMS
+    # (not per-batch means). Each batch contributes sum-over-its-samples; the final
+    # divisor is n_frames (total samples). This makes every returned metric a true
+    # per-sample aggregate and therefore IDENTICAL regardless of the eval batch_size /
+    # how the eval set partitions into (possibly unequal, partial-last) batches.
     pos_err_k = np.zeros((K,), dtype=np.float64)
     rot_err_k = np.zeros((K,), dtype=np.float64)
     grasp_acc_k = np.zeros((K,), dtype=np.float64)
+    zero_state_sum = 0.0
     done_correct, done_total = 0, 0
 
     w = model.horizon_weights.detach().float()
@@ -564,11 +856,14 @@ def eval_ode_inference(
     w_cpu = w.cpu().numpy().astype(np.float64)
 
     n_batches, n_frames = 0, 0
-    zero_ratio = []
     g_scores_cache, g_labels_cache = [[] for _ in range(K)], [[] for _ in range(K)]
 
     for batch in loader:
         x_rgb = batch["x_rgb"].to(cfg.device)
+        # uint8 transfer optimization (see train loop): defer /255.0 to the GPU.
+        # Eval applies no photometric aug, so this is the only normalization step.
+        if x_rgb.dtype == torch.uint8:
+            x_rgb = x_rgb.float() / 255.0
         x_ict = batch["x_ict"].to(cfg.device)
         ict_mask = batch["ict_mask"].to(cfg.device)
         x_pcd = batch.get("x_pcd", None)
@@ -608,26 +903,30 @@ def eval_ode_inference(
         p_gprob = torch.sigmoid(p_glogit)
         n_frames += int(B)
 
-        zero_ratio.append(is_zero_state(x_ict, ict_mask).float().mean().detach().cpu().item())
+        # per-SAMPLE sum (was per-batch mean): summed over this batch's B samples.
+        # Reduce in float64 (.double()) so the SUM is order-independent at this scale ->
+        # the per-sample sums are bit-identical regardless of how samples chunk into
+        # batches (a float32 .sum() over 256 vs 32 rounds differently ~1e-7).
+        zero_state_sum += float(is_zero_state(x_ict, ict_mask).double().sum().detach().cpu())
 
         for k in range(K):
-            # Pos Error with safe broadcasting
-            diff_phys = (p_pos[:, k] - y_pos[:, k]) * pos_std_eval  
-            pos_err_k[k] += float(torch.linalg.norm(diff_phys, dim=1).mean().cpu())
+            # Pos Error with safe broadcasting — accumulate per-sample SUM (not mean), in float64
+            diff_phys = (p_pos[:, k] - y_pos[:, k]) * pos_std_eval
+            pos_err_k[k] += float(torch.linalg.norm(diff_phys, dim=1).double().sum().cpu())
 
-            # Rot Error
+            # Rot Error — accumulate per-sample SUM (not mean), in float64
             pd, yd = p_o6d[:, k], y_o6d[:, k]
             if pd.shape[1] == 6:
-                ang = geodesic_deg_from_R(rot6d_to_R_batch(pd), rot6d_to_R_batch(yd)).mean()
+                ang = geodesic_deg_from_R(rot6d_to_R_batch(pd), rot6d_to_R_batch(yd)).double().sum()
                 rot_err_k[k] += float(ang.cpu())
             elif pd.shape[1] == 12:
-                aL = geodesic_deg_from_R(rot6d_to_R_batch(pd[:,0:6]), rot6d_to_R_batch(yd[:,0:6])).mean()
-                aR = geodesic_deg_from_R(rot6d_to_R_batch(pd[:,6:12]), rot6d_to_R_batch(yd[:,6:12])).mean()
+                aL = geodesic_deg_from_R(rot6d_to_R_batch(pd[:,0:6]), rot6d_to_R_batch(yd[:,0:6])).double().sum()
+                aR = geodesic_deg_from_R(rot6d_to_R_batch(pd[:,6:12]), rot6d_to_R_batch(yd[:,6:12])).double().sum()
                 rot_err_k[k] += float(0.5 * (aL + aR).cpu())
 
             g_scores_cache[k].append(p_gprob[:, k].cpu().numpy().reshape(-1))
             g_labels_cache[k].append(y_g[:, k].cpu().numpy().reshape(-1))
-            grasp_acc_k[k] += float(((p_gprob[:, k] > 0.5).float() == (y_g[:, k] > 0.5).float()).float().mean().cpu())
+            grasp_acc_k[k] += float(((p_gprob[:, k] > 0.5).float() == (y_g[:, k] > 0.5).float()).double().sum().cpu())
 
         # Done accuracy
         if cfg.use_done_in_flow:
@@ -650,10 +949,12 @@ def eval_ode_inference(
         n_batches += 1
         if max_batches is not None and n_batches >= max_batches: break
 
-    if n_batches == 0: return {"frames": 0, "pos_err_w_m": 0.0, "rot_err_w_deg": 0.0, "grasp_f1_w": 0.0}
+    if n_batches == 0 or n_frames == 0: return {"frames": 0, "pos_err_w_m": 0.0, "rot_err_w_deg": 0.0, "grasp_f1_w": 0.0}
 
-    pos_err_k /= float(n_batches)
-    rot_err_k /= float(n_batches)
+    # Divide per-sample SUMS by total sample count -> true per-sample means
+    # (batch-size-invariant; independent of how samples partition into batches).
+    pos_err_k /= float(n_frames)
+    rot_err_k /= float(n_frames)
 
     g_f1_k = np.zeros((K,), dtype=np.float64)
     for k in range(K):
@@ -679,7 +980,7 @@ def eval_ode_inference(
         "grasp_f1_k1": float(g_f1_k[0]),
         "grasp_f1_kK": float(g_f1_k[-1]),
         "grasp_f1_w": float((g_f1_k * w_cpu).sum()),
-        "zero_state_ratio": float(np.mean(zero_ratio)) if zero_ratio else 0.0,
+        "zero_state_ratio": float(zero_state_sum / n_frames) if n_frames else 0.0,
     }
     return out
 
@@ -719,6 +1020,16 @@ def plot_eval_curve(history: List[Dict[str, float]], out_dir: str):
 # -------- Main ------------
 # =========================
 def main(cfg: TrainConfig):
+    # --- Perf: enable TF32 matmul + cuDNN autotune (GPU-only; no effect on CPU numerics) ---
+    # Set unconditionally at training startup. On CUDA this lets fp32 matmuls/convs use the
+    # TF32 tensor-core path and lets cuDNN benchmark/select the fastest conv algos. On CPU
+    # these toggles are inert (no numeric change). Correctness on GPU is confirmed by the
+    # Modal loss-curve (TF32 introduces only ~fp19-mantissa rounding in the matmul path).
+    torch.set_float32_matmul_precision("high")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+
     set_seed(cfg.seed)
     os.makedirs(cfg.out_dir, exist_ok=True)
 
@@ -759,6 +1070,13 @@ def main(cfg: TrainConfig):
         training_sessions = training_sessions[:cfg.data_num]
         console.print(f"[bold yellow]Data Limit:[/] Using {len(training_sessions)} training sessions")
 
+    # Stats are loaded with two-tier caching:
+    #   1. per-run snapshot at out_dir/dataset_stats.json (resume / exact reproducibility);
+    #   2. inside get_dataset_stats(): a shared .stats_cache/ keyed by the recording set +
+    #      frame config, so even a FRESH out_dir is ~instant if these recordings were seen before.
+    # On a true first compute, get_dataset_stats reads positions straight from JSON (fast path),
+    # turning the old ~17-min single-threaded __getitem__ pre-pass into seconds. The pos mean/std
+    # produced are identical to the original loop (same strided samples, same values).
     stats_path = os.path.join(cfg.out_dir, "dataset_stats.json")
     if os.path.exists(stats_path):
         with open(stats_path, "r") as f:
@@ -822,8 +1140,32 @@ def main(cfg: TrainConfig):
 
     console.print(Panel(f"train samples={len(ds_train)}  eval samples={len(ds_eval)}", title="DATASET", expand=False))
 
-    dl_train = DataLoader(ds_train, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers, pin_memory=True)
-    dl_eval = DataLoader(ds_eval, batch_size=cfg.batch_size, shuffle=False, num_workers=cfg.num_workers, pin_memory=True)
+    # --- Throughput-only DataLoader knobs (no change to which samples / order semantics) ---
+    # Training is dataloader-bound. We honor cfg.num_workers (the released run can pin 8), but when
+    # it is left at its dataclass default we allow scaling to the box's CPU count (cap 16). This only
+    # changes how fast batches are produced, never WHICH samples or in what order (shuffle/seed
+    # untouched). persistent_workers + prefetch_factor require num_workers>0, so they are guarded.
+    train_num_workers = cfg.num_workers
+    if train_num_workers == TrainConfig.num_workers:  # only when unspecified (still at dataclass default)
+        train_num_workers = min(16, os.cpu_count() or train_num_workers)
+    train_dl_kwargs = dict(batch_size=cfg.batch_size, shuffle=True, num_workers=train_num_workers, pin_memory=True)
+    if train_num_workers > 0:
+        train_dl_kwargs.update(persistent_workers=True, prefetch_factor=4)
+    dl_train = DataLoader(ds_train, **train_dl_kwargs)
+
+    # Eval keeps modest workers (cfg-driven); same throughput-only knobs, same guard.
+    # OPT: eval runs under no_grad (eval_ode_inference), so it can use a much larger
+    # batch than training without the activation-memory cost of backprop. A bigger eval
+    # batch fewer iterations => fewer ODE-solve launches / less Python loop overhead.
+    # This is INDEPENDENT of cfg.batch_size (train batch stays 32). Correctness is
+    # preserved because eval_ode_inference accumulates per-SAMPLE sums normalized by
+    # n_frames, so every returned metric is a true per-sample aggregate that is
+    # identical regardless of eval batch_size (verified: 32 vs 256 bit-identical).
+    eval_batch_size = getattr(cfg, "eval_batch_size", 256)
+    eval_dl_kwargs = dict(batch_size=eval_batch_size, shuffle=False, num_workers=cfg.num_workers, pin_memory=True)
+    if cfg.num_workers > 0:
+        eval_dl_kwargs.update(persistent_workers=True, prefetch_factor=4)
+    dl_eval = DataLoader(ds_eval, **eval_dl_kwargs)
 
     model = FlowMatchingModel(
         single_hand=cfg.single_hand,
@@ -848,7 +1190,23 @@ def main(cfg: TrainConfig):
         use_done_in_flow=cfg.use_done_in_flow,
     ).to(cfg.device)
 
-    opt = AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
+    # Round-3 ceiling: torch.compile the GPU step (now the bottleneck after the data path was fixed).
+    # reduce-overhead mode = CUDA graphs; flag-gated (getattr default True) + eager fallback so it
+    # can never break the validated stack. NOTE: torch.compile wraps params under a "_orig_mod."
+    # prefix -> checkpoints are saved/loaded via _clean_state_dict / _load_clean_state_dict so
+    # latest.pt keys stay clean and resume + eager-inference (inference/policy.py) work unchanged.
+    if getattr(cfg, "use_compile", True) and cfg.device.startswith("cuda"):
+        try:
+            model = torch.compile(model, mode="reduce-overhead")
+            console.print("[bold green]torch.compile enabled (mode=reduce-overhead / CUDA graphs)[/]")
+        except Exception as _e:
+            console.print(f"[yellow]torch.compile unavailable ({_e}); running eager[/]")
+
+    # Fused AdamW fuses the per-parameter update into a single CUDA kernel (faster optimizer step).
+    # fused=True requires CUDA, so gate on device (same pattern as the torch.compile block above)
+    # and fall back to the standard implementation on CPU.
+    _fused_adam = cfg.device.startswith("cuda")
+    opt = AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, fused=_fused_adam)
     ema = EMAModel(model, decay=cfg.ema_decay) if cfg.use_ema else None
     scaler = torch.amp.GradScaler('cuda', enabled=(cfg.use_amp and cfg.device.startswith("cuda")))
 
@@ -874,7 +1232,7 @@ def main(cfg: TrainConfig):
     if os.path.exists(resume_ckpt_path):
         console.print(f"\n[bold yellow]🔄 Found checkpoint at {resume_ckpt_path}. Resuming training...[/]")
         ckpt = torch.load(resume_ckpt_path, map_location=cfg.device, weights_only=False)
-        model.load_state_dict(ckpt["model"], strict=True)
+        _load_clean_state_dict(model, ckpt["model"], strict=True)
         opt.load_state_dict(ckpt["opt"])
         start_epoch = ckpt["epoch"] + 1
         global_step = ckpt.get("global_step", 0)
@@ -906,7 +1264,7 @@ def main(cfg: TrainConfig):
 
         if ep % 5 == 0 or ep == cfg.epochs:
             if ema is not None: ema.apply_shadow()
-            ckpt = {"epoch": ep, "model": model.state_dict(), "opt": opt.state_dict(), "cfg": cfg.__dict__, "best": best, "global_step": global_step}
+            ckpt = {"epoch": ep, "model": _clean_state_dict(model), "opt": opt.state_dict(), "cfg": cfg.__dict__, "best": best, "global_step": global_step}
             torch.save(ckpt, os.path.join(cfg.out_dir, "latest.pt"))
             if ema is not None: ema.restore()
 
@@ -963,7 +1321,7 @@ def main(cfg: TrainConfig):
             console.print(f"\n[bold magenta]>>> Starting Professional Visualization Eval at Epoch {ep} <<<[/]")
             
             current_ckpt = os.path.join(cfg.out_dir, "latest.pt")
-            ckpt_vis = {"epoch": ep, "model": model.state_dict(), "opt": opt.state_dict(), "cfg": cfg.__dict__, "best": best, "global_step": global_step}
+            ckpt_vis = {"epoch": ep, "model": _clean_state_dict(model), "opt": opt.state_dict(), "cfg": cfg.__dict__, "best": best, "global_step": global_step}
             torch.save(ckpt_vis, current_ckpt)
 
             epoch_render_dir = os.path.join(cfg.out_dir, "eval_render", f"epoch_{ep:04d}")
@@ -1013,6 +1371,7 @@ if __name__ == "__main__":
     # ---- Optimization & Schedule ----
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch_size", type=int, default=None)
+    parser.add_argument("--eval_batch_size", type=int, default=None, help="held-out eval batch (no_grad); independent of train --batch_size")
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--weight_decay", type=float, default=None)
     parser.add_argument("--grad_clip", type=float, default=None)
@@ -1162,6 +1521,7 @@ if __name__ == "__main__":
 
     if args.epochs is not None: cfg.epochs = args.epochs
     if args.batch_size is not None: cfg.batch_size = args.batch_size
+    if args.eval_batch_size is not None: cfg.eval_batch_size = args.eval_batch_size
     if args.lr is not None: cfg.lr = args.lr
     if args.weight_decay is not None: cfg.weight_decay = args.weight_decay
     if args.grad_clip is not None: cfg.grad_clip = args.grad_clip

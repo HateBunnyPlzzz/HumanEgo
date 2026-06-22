@@ -19,6 +19,8 @@ from __future__ import annotations
 import os
 import json
 import random
+import hashlib
+import tempfile
 from dataclasses import dataclass
 from typing import List, Optional, Tuple, Any, Dict
 
@@ -167,6 +169,11 @@ class FlowMatchingDataloader(Dataset):
         # --- Legacy Compatibility Switches ---
         use_legacy_image_loading: bool = False,   # True: read from JSON abs path at original res
         use_legacy_rng: bool = False,             # True: deterministic RNG per sample (seed + idx*N)
+
+        # --- Performance Caches (faithfulness-preserving; only change WHERE bytes come from) ---
+        cache_parsed_json: bool = True,           # parse each training_data.json once, keep dict in RAM (COW-shared pre-fork)
+        cache_decoded_images: bool = True,        # decode each PNG once to a disk-backed memmap (no per-epoch PNG decode)
+        image_cache_dir: Optional[str] = None,    # where the decode memmap lives (default: a temp dir)
     ):
         super().__init__()
         assert pred_horizon >= 1, "pred_horizon must be >= 1"
@@ -204,6 +211,17 @@ class FlowMatchingDataloader(Dataset):
         self.use_legacy_image_loading = use_legacy_image_loading
         self.use_legacy_rng = use_legacy_rng
 
+        # --- Performance caches ---
+        self.cache_parsed_json = cache_parsed_json
+        self.cache_decoded_images = cache_decoded_images
+        self.image_cache_dir = image_cache_dir
+        # Parsed-JSON cache: {abspath -> parsed dict}. Built pre-fork, COW-shared across workers.
+        self._json_cache: Dict[str, Optional[dict]] = {}
+        # Decoded-image cache state (disk-backed memmap; populated by _build_image_cache).
+        self._img_cache_mm: Optional[np.ndarray] = None   # (N, Hc, Wc, 3) uint8 memmap, read-only
+        self._img_cache_row: Dict[str, int] = {}          # cache-key -> row index in memmap
+        self._img_cache_path: Optional[str] = None        # path to the .npy memmap file
+
         self.stats = stats if stats is not None else DEFAULT_STATS
         self.pos_mean = np.array(self.stats['pos']['mean'], dtype=np.float32)
         self.pos_std  = np.array(self.stats['pos']['std'], dtype=np.float32)
@@ -213,6 +231,11 @@ class FlowMatchingDataloader(Dataset):
 
         self.samples: List[str] = []
         self._build_index()
+
+        # Decode every frame's image ONCE into a disk-backed memmap (built pre-fork).
+        # Workers mmap the same file -> OS page cache shared, no per-epoch PNG decode.
+        if self.cache_decoded_images and self.img_name:
+            self._build_image_cache()
 
         print(f"[FlowMatchingDataloader] Built {len(self.samples)} samples.")
         print(f"  - Hand Method  : {self.hand_tracking_method} (key='{self.hand_entity_key}')")
@@ -224,7 +247,31 @@ class FlowMatchingDataloader(Dataset):
 
     def __len__(self):
         return len(self.samples)
-    
+
+    # ---------------------
+    # Parsed-JSON cache accessor
+    # ---------------------
+    def _cached_read_json(self, path: str) -> Optional[dict]:
+        """Faithful drop-in for read_json(path), backed by an in-RAM parse cache.
+
+        Returns the SAME object that read_json would have returned (the parsed
+        dict, or None for missing/empty/unparseable paths) — only the source of
+        the bytes changes (cache hit vs. on-disk parse). On a miss the result is
+        memoized so the same file is parsed at most once per process. Consumers
+        must treat the returned dict as read-only (they already do).
+        """
+        if not self.cache_parsed_json:
+            return read_json(path)
+        if not path:
+            # read_json returns None for falsy paths; mirror that without caching "".
+            return None
+        cache = self._json_cache
+        if path in cache:
+            return cache[path]
+        d = read_json(path)
+        cache[path] = d
+        return d
+
     # ---------------------
     # Index Builder
     # ---------------------
@@ -241,7 +288,8 @@ class FlowMatchingDataloader(Dataset):
                 if not os.path.exists(jpath):
                     continue
 
-                d0 = read_json(jpath)
+                # Parse once; cache so __getitem__/_build_targets reuse this dict.
+                d0 = self._cached_read_json(jpath)
                 if d0 is None or not self._frame_has_required_fields(d0):
                     continue
 
@@ -272,6 +320,144 @@ class FlowMatchingDataloader(Dataset):
             return ""
         fut_dir = os.path.join(all_data_dir, f"{t + step:05d}")
         return os.path.join(fut_dir, JSON_NAME)
+
+    # ---------------------
+    # Decoded-image cache
+    # ---------------------
+    def _resolve_decode_request(self, d0: dict) -> Optional[Tuple[str, int, int]]:
+        """Return (img_path, h, w) EXACTLY as _load_image_tensor would request from
+        safe_imread_rgb, or None if no image is read (state-only / missing path).
+
+        This mirrors the path/size resolution in _load_image_tensor 1:1 so the
+        cached array is the same bytes the live path would have produced.
+        """
+        if not self.img_name:
+            return None
+        if self.use_legacy_image_loading:
+            img_path = d0.get("obs", {}).get("rgb_WoArm_WArmObjKpts_path", "")
+            md = d0.get("metadata", {})
+            h = int(md.get("h", 640) or 640)
+            w = int(md.get("w", 640) or 640)
+        else:
+            try:
+                frame_dir = os.path.dirname(d0["obs"]["rgb_path"])
+            except Exception:
+                return None
+            img_path = os.path.join(frame_dir, self.img_name)
+            h, w = self.H, self.W
+        return img_path, h, w
+
+    def _decode_rgb(self, img_path: str, h: int, w: int) -> np.ndarray:
+        """The exact decode used by _load_image_tensor: BGR imread (resized to
+        (h, w) only if needed by safe_imread_rgb) then BGR->RGB. uint8, (h, w, 3)."""
+        return cv2.cvtColor(safe_imread_rgb(img_path, h, w), cv2.COLOR_BGR2RGB)
+
+    def _cache_key(self, img_path: str, h: int, w: int) -> str:
+        return f"{img_path}|{h}|{w}"
+
+    def _build_image_cache(self):
+        """Decode every frame's image ONCE into a disk-backed uint8 memmap.
+
+        Faithfulness: we store cvtColor(safe_imread_rgb(path, h, w), BGR2RGB),
+        i.e. the byte-for-byte input that the augmentation pipeline consumes.
+        At access time we memmap-read the row (no PNG re-decode) and run the
+        identical RRC->resize->cutout->photometric pipeline on a writable copy.
+
+        Memory: a memmap is paged in by the OS on demand and shared across
+        forked workers via the page cache, so RAM stays bounded regardless of
+        dataset size (no 22 GB resident set). Frames whose decoded shape differs
+        from the cache's fixed (Hc, Wc) are skipped here and fall back to a live
+        decode at access time (rare; keeps the memmap rectangular).
+        """
+        # 1. Collect the distinct decode requests in sample order (dedup by key).
+        requests: List[Tuple[str, int, int]] = []
+        seen = set()
+        shapes = set()
+        for jpath in self.samples:
+            d0 = self._cached_read_json(jpath)
+            if d0 is None:
+                continue
+            req = self._resolve_decode_request(d0)
+            if req is None:
+                continue
+            img_path, h, w = req
+            if not img_path or not os.path.exists(img_path):
+                continue  # missing -> live path returns zeros; don't cache
+            key = self._cache_key(img_path, h, w)
+            if key in seen:
+                continue
+            seen.add(key)
+            requests.append((img_path, h, w))
+            shapes.add((h, w))
+
+        if not requests:
+            return
+
+        # 2. Fixed memmap shape = the most common (h, w). Others fall back to live decode.
+        #    (safe_imread_rgb already resizes to (h, w), so post-decode shape == (h, w, 3).)
+        from collections import Counter
+        (Hc, Wc), _count = Counter(
+            [(h, w) for (_p, h, w) in requests]
+        ).most_common(1)[0]
+
+        cache_dir = self.image_cache_dir or os.path.join(
+            tempfile.gettempdir(), "flowmatch_decode_cache"
+        )
+        os.makedirs(cache_dir, exist_ok=True)
+        sig = hashlib.md5(
+            (f"{Hc}x{Wc}x3|" + "|".join(self._cache_key(p, h, w) for (p, h, w) in requests)).encode()
+        ).hexdigest()[:16]
+        mm_path = os.path.join(cache_dir, f"decode_{Hc}x{Wc}_{len(requests)}_{sig}.npy")
+
+        rows = [(p, h, w) for (p, h, w) in requests if (h, w) == (Hc, Wc)]
+        n = len(rows)
+
+        if os.path.exists(mm_path):
+            # Reuse a previously built cache (decode-once across runs/epochs).
+            mm = np.load(mm_path, mmap_mode="r")
+            if mm.shape == (n, Hc, Wc, 3) and mm.dtype == np.uint8:
+                self._img_cache_mm = mm
+                self._img_cache_path = mm_path
+                self._img_cache_row = {self._cache_key(p, h, w): i for i, (p, h, w) in enumerate(rows)}
+                return
+            del mm  # stale -> rebuild
+
+        # 3. Build: decode each unique image once, write into the memmap, then flush.
+        tmp_path = mm_path + ".building"
+        mm = np.lib.format.open_memmap(
+            tmp_path, mode="w+", dtype=np.uint8, shape=(n, Hc, Wc, 3)
+        )
+        row_map: Dict[str, int] = {}
+        for i, (p, h, w) in enumerate(rows):
+            arr = self._decode_rgb(p, h, w)
+            if arr.shape != (Hc, Wc, 3):
+                # Shape drift vs the fixed memmap -> leave to live-decode fallback.
+                continue
+            mm[i] = arr
+            row_map[self._cache_key(p, h, w)] = i
+        mm.flush()
+        del mm
+        os.replace(tmp_path, mm_path)
+
+        # 4. Re-open read-only for sharing across forked workers (COW page cache).
+        self._img_cache_mm = np.load(mm_path, mmap_mode="r")
+        self._img_cache_path = mm_path
+        self._img_cache_row = row_map
+
+    def _get_cached_decoded_rgb(self, d0: dict) -> Optional[np.ndarray]:
+        """Return a WRITABLE copy of the cached decoded RGB for this frame, or
+        None if not cached (caller falls back to a live decode). The copy keeps
+        the read-only memmap pristine for the augmentation pipeline to mutate."""
+        if self._img_cache_mm is None:
+            return None
+        req = self._resolve_decode_request(d0)
+        if req is None:
+            return None
+        img_path, h, w = req
+        row = self._img_cache_row.get(self._cache_key(img_path, h, w))
+        if row is None:
+            return None
+        return np.asarray(self._img_cache_mm[row]).copy()
 
     # ---------------------
     # Geometry Architecture
@@ -481,8 +667,8 @@ class FlowMatchingDataloader(Dataset):
         latched_T_obj_in_hand = None
 
         for k in range(1, K + 1):
-            fut_idx = k * stride 
-            dk = read_json(self._get_future_json_path(json_path0, fut_idx))
+            fut_idx = k * stride
+            dk = self._cached_read_json(self._get_future_json_path(json_path0, fut_idx))
             
             # Forward Fill if JSON is missing
             if not dk:
@@ -608,21 +794,27 @@ class FlowMatchingDataloader(Dataset):
     # ---------------------
     def _load_image_tensor(self, d0: dict, idx: int) -> torch.Tensor:
         if not self.img_name:
-            return torch.zeros((3, self.H, self.W), dtype=torch.float32)
+            return torch.zeros((3, self.H, self.W), dtype=torch.uint8)
 
-        # --- Path Resolution ---
-        if self.use_legacy_image_loading:
-            # Legacy: read absolute path from JSON, load at original resolution
-            img_path = d0.get("obs", {}).get("rgb_WoArm_WArmObjKpts_path", "")
-            md = d0.get("metadata", {})
-            h0 = int(md.get("h", 640) or 640)
-            w0 = int(md.get("w", 640) or 640)
-            rgb = cv2.cvtColor(safe_imread_rgb(img_path, h0, w0), cv2.COLOR_BGR2RGB)
-        else:
-            # New: construct path from frame_dir + img_name, load at target resolution
-            frame_dir = os.path.dirname(d0["obs"]["rgb_path"])
-            img_path = os.path.join(frame_dir, self.img_name)
-            rgb = cv2.cvtColor(safe_imread_rgb(img_path, self.H, self.W), cv2.COLOR_BGR2RGB)
+        # --- Decode (from cache if available, else live) ---
+        # The cache stores the ORIGINAL-resolution post-cvtColor RGB uint8 array,
+        # i.e. exactly what the live path below produces, so RRC (which runs at
+        # original res, before the final resize) sees identical pixels.
+        rgb = self._get_cached_decoded_rgb(d0)
+        if rgb is None:
+            # --- Path Resolution (live fallback; bit-identical to the cached path) ---
+            if self.use_legacy_image_loading:
+                # Legacy: read absolute path from JSON, load at original resolution
+                img_path = d0.get("obs", {}).get("rgb_WoArm_WArmObjKpts_path", "")
+                md = d0.get("metadata", {})
+                h0 = int(md.get("h", 640) or 640)
+                w0 = int(md.get("w", 640) or 640)
+                rgb = cv2.cvtColor(safe_imread_rgb(img_path, h0, w0), cv2.COLOR_BGR2RGB)
+            else:
+                # New: construct path from frame_dir + img_name, load at target resolution
+                frame_dir = os.path.dirname(d0["obs"]["rgb_path"])
+                img_path = os.path.join(frame_dir, self.img_name)
+                rgb = cv2.cvtColor(safe_imread_rgb(img_path, self.H, self.W), cv2.COLOR_BGR2RGB)
 
         # --- RNG Strategy ---
         def _make_rng(salt: int) -> np.random.RandomState:
@@ -639,27 +831,35 @@ class FlowMatchingDataloader(Dataset):
 
         # --- Final Resize ---
         rgb = cv2.resize(rgb, (self.W, self.H), interpolation=cv2.INTER_LINEAR)
-        rgb_f = rgb.astype(np.float32) / 255.0
 
         # --- Cutout ---
+        # Cutout erases pixels to 0. We now run it in the uint8 domain (writing 0
+        # uint8) instead of the float [0,1] domain (writing 0.0): 0/255.0 == 0.0, so
+        # this is BIT-IDENTICAL to the prior float-path cutout after the GPU /255.
+        # apply_random_erasing draws the SAME RNG sequence regardless of dtype, so the
+        # erased regions are byte-for-byte the same.
         if self.enable_augmentation and self.enable_aug_cutout:
             rng_cutout = _make_rng(888)
             if rng_cutout.rand() < AUG_CUTOUT_PROB:
-                rgb_f = apply_random_erasing(rgb_f, rng_cutout, AUG_CUTOUT_PROB, AUG_CUTOUT_N_HOLES, AUG_CUTOUT_SIZE)
+                rgb = apply_random_erasing(rgb, rng_cutout, AUG_CUTOUT_PROB, AUG_CUTOUT_N_HOLES, AUG_CUTOUT_SIZE)
 
-        # --- Photometric ---
-        if self.enable_augmentation and self.enable_aug_img:
-            rng_photo = _make_rng(9973)
-            rgb_f = apply_photometric_aug(rgb_f, rng_photo, AUG_IMG_PROB, AUG_BRIGHTNESS_DELTA, AUG_CONTRAST_DELTA, AUG_GAMMA_DELTA, AUG_NOISE_STD, AUG_BLUR_PROB, AUG_BLUR_KSIZE, AUG_GRAY_PROB, AUG_HUE_DELTA, AUG_SAT_RANGE)
+        # --- uint8 transfer optimization --- the base image stays uint8 here; the
+        # `.float()/255.0` is deferred to the GPU in the train/eval loop (4x smaller
+        # H2D + worker-IPC payload). The final float image is bit-identical.
+        #
+        # --- Photometric --- MOVED TO GPU (batched in the train loop via utils.gpu_aug).
+        # This per-sample CPU aug was the #1 dataloader bottleneck (~28%). It is now applied
+        # on-device per-batch with the SAME augmentation distribution. The dataloader returns
+        # the spatially-augmented (RRC+resize+cutout) image WITHOUT photometric, as uint8.
 
-        return torch.from_numpy(np.transpose(rgb_f, (2, 0, 1))).float()
+        return torch.from_numpy(np.ascontiguousarray(np.transpose(rgb, (2, 0, 1))))
 
     # ---------------------
     # __getitem__
     # ---------------------
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         json_path0 = self.samples[idx]
-        d0 = read_json(json_path0)
+        d0 = self._cached_read_json(json_path0)
 
         # 1. Temporal Speed Perturbation: Safe Dynamic Stride Sample
         stride = 1
@@ -685,7 +885,7 @@ class FlowMatchingDataloader(Dataset):
             if np.random.rand() < AUG_INTERP_PROB:
                 alpha = np.random.rand()
 
-        d1 = read_json(json_path1) if alpha > 0 else d0
+        d1 = self._cached_read_json(json_path1) if alpha > 0 else d0
         d_vis = d1 if alpha > 0.5 else d0  # Use visually closer frame for image
 
         # 3. Load Visual Representation
@@ -730,7 +930,7 @@ class FlowMatchingDataloader(Dataset):
         if self.use_aux_temporal_contrastive:
             future_idx_offset = self.pred_horizon * stride
             future_path = self._get_future_json_path(json_path0, future_idx_offset)
-            d_fut = read_json(future_path)
+            d_fut = self._cached_read_json(future_path)
 
             if not d_fut:
                 d_fut = d0

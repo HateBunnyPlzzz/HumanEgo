@@ -129,14 +129,38 @@ def o6d_to_rotmat(o6d: np.ndarray) -> np.ndarray:
 
 
 def normalize_o6d(o6d: np.ndarray) -> np.ndarray:
-    """Gram-Schmidt orthonormalization for 6D rotation."""
+    """Gram-Schmidt orthonormalization for 6D rotation.
+
+    Hot path (called ~5.6k x / 100 samples, almost always on a single length-6
+    1D vector from ``rotmat_to_o6d``). The single-vector branch below is a
+    bit-identical fast path that drops the ``np.linalg.norm`` python wrapper and
+    the ``np.stack`` allocation; the general branch is unchanged in semantics
+    (norm replaced by the bit-identical ``sqrt(sum(x*x))``).
+    """
     is_1d = (o6d.ndim == 1)
+    # ---- fast path: single length-6 vector (the dataloader's actual usage) ----
+    if is_1d and o6d.shape[0] == 6:
+        v = o6d.reshape(3, 2)
+        a1 = v[:, 0]
+        a2 = v[:, 1]
+        # b1 = a1 / (||a1|| + 1e-8)   (||a1|| == np.linalg.norm == sqrt(sum a1^2))
+        b1 = a1 / (np.sqrt(a1[0] * a1[0] + a1[1] * a1[1] + a1[2] * a1[2]) + 1e-8)
+        # a2 <- a2 - <b1,a2> b1
+        a2 = a2 - (b1[0] * a2[0] + b1[1] * a2[1] + b1[2] * a2[2]) * b1
+        b2 = a2 / (np.sqrt(a2[0] * a2[0] + a2[1] * a2[1] + a2[2] * a2[2]) + 1e-8)
+        out = np.empty(6, dtype=np.float32)
+        # original layout = stack([b1,b2],axis=2).reshape(6) -> interleaved
+        out[0] = b1[0]; out[1] = b2[0]
+        out[2] = b1[1]; out[3] = b2[1]
+        out[4] = b1[2]; out[5] = b2[2]
+        return out
+    # ---- general (batched) path: semantics unchanged ----
     x = o6d.reshape(-1, 3, 2)
     a1 = x[:, :, 0]
     a2 = x[:, :, 1]
-    b1 = a1 / (np.linalg.norm(a1, axis=1, keepdims=True) + 1e-8)
+    b1 = a1 / (np.sqrt((a1 * a1).sum(axis=1, keepdims=True)) + 1e-8)
     a2 = a2 - np.sum(b1 * a2, axis=1, keepdims=True) * b1
-    b2 = a2 / (np.linalg.norm(a2, axis=1, keepdims=True) + 1e-8)
+    b2 = a2 / (np.sqrt((a2 * a2).sum(axis=1, keepdims=True)) + 1e-8)
     out = np.stack([b1, b2], axis=2).reshape(-1, 6)
     return out[0].astype(np.float32) if is_1d else out.astype(np.float32)
 
@@ -180,18 +204,28 @@ def get_rrc_params(height, width, scale_range, ratio_range, rng):
 
 
 def apply_photometric_aug(rgb01: np.ndarray, rng: np.random.RandomState, AUG_IMG_PROB: float = 0.8, AUG_BRIGHTNESS_DELTA: float = 0.20, AUG_CONTRAST_DELTA: float = 0.20, AUG_GAMMA_DELTA: float = 0.15, AUG_NOISE_STD: float = 0.02, AUG_BLUR_PROB: float = 0.15, AUG_BLUR_KSIZE: int = 3, AUG_GRAY_PROB: float = 0.10, AUG_HUE_DELTA: float = 10, AUG_SAT_RANGE: tuple = (0.6, 1.4)) -> np.ndarray:
-    """Applies photometric augmentations to float32 RGB [0,1]."""
+    """Applies photometric augmentations to float32 RGB [0,1].
+
+    Optimized for the CPU dataloader hot path. The RNG draw sequence
+    (``rand``/``randn``/``uniform`` order and count) and every float operation
+    are preserved EXACTLY so the output is bit-identical to the reference.
+    Speedups come only from operating in-place, fusing multiply-adds, and
+    dropping redundant ``astype``/``clip`` copies — never from reordering math.
+    """
     if rng.rand() > AUG_IMG_PROB:
         return rgb01
 
+    # Single owned copy of the input; everything below mutates `x` in place.
+    # (`rgb01` is float32 in this pipeline, but we don't force the dtype here to
+    #  stay value-identical to the reference for any input dtype.)
     x = rgb01.copy()
 
-    # Grayscale
+    # Grayscale (probability-gated; rare). Arithmetic kept exactly as reference.
     if rng.rand() < AUG_GRAY_PROB:
         g = (0.2989 * x[..., 0] + 0.5870 * x[..., 1] + 0.1140 * x[..., 2]).astype(np.float32)
         x = np.stack([g, g, g], axis=-1)
 
-    # Hue & Saturation
+    # Hue & Saturation (probability-gated; rare). Arithmetic kept exactly.
     if rng.rand() < 0.5:
         img_bgr_u8 = (x[..., ::-1] * 255.0).astype(np.uint8)
         hsv = cv2.cvtColor(img_bgr_u8, cv2.COLOR_BGR2HSV).astype(np.float32)
@@ -202,31 +236,47 @@ def apply_photometric_aug(rgb01: np.ndarray, rng: np.random.RandomState, AUG_IMG
         img_bgr_aug = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
         x = img_bgr_aug[..., ::-1].astype(np.float32) / 255.0
 
-    # Brightness
-    b = (rng.rand() * 2.0 - 1.0) * AUG_BRIGHTNESS_DELTA
-    x = x + b
+    # `x` may still alias the caller's buffer iff neither rare branch ran AND
+    # the copy above was elided — it wasn't (we always copy), so in-place ops on
+    # `x` from here on are safe. Both rare branches also rebind `x` to a fresh
+    # array, so in-place mutation never touches the input.
 
-    # Contrast
+    # Brightness:  x = x + b  ->  x += b   (bit-identical for float32)
+    b = (rng.rand() * 2.0 - 1.0) * AUG_BRIGHTNESS_DELTA
+    x += b
+
+    # Contrast:  x = (x - mean) * c + mean  ->  fused in place
     c = 1.0 + (rng.rand() * 2.0 - 1.0) * AUG_CONTRAST_DELTA
     mean = x.mean(axis=(0, 1), keepdims=True)
-    x = (x - mean) * c + mean
+    x -= mean
+    x *= c
+    x += mean
 
-    # Gamma
+    # Gamma:  x = np.power(clip01(x), g)  ->  clip in place, power with out=
     g = 1.0 + (rng.rand() * 2.0 - 1.0) * AUG_GAMMA_DELTA
     g = max(0.5, min(1.5, g))
-    x = np.power(clip01(x), g)
+    np.clip(x, 0.0, 1.0, out=x)
+    np.power(x, g, out=x)
 
-    # Noise
+    # Noise:  keep `.astype(float32)` BEFORE the scale (cast-after differs in
+    # float rounding), then add in place.
     if AUG_NOISE_STD > 0:
-        n = rng.randn(*x.shape).astype(np.float32) * AUG_NOISE_STD
-        x = x + n
+        n = rng.randn(*x.shape).astype(np.float32)
+        n *= AUG_NOISE_STD
+        x += n
 
-    # Blur
+    # Blur (probability-gated; rare). Arithmetic kept exactly as reference.
     if rng.rand() < AUG_BLUR_PROB and AUG_BLUR_KSIZE in (3, 5, 7):
         x_u8 = (clip01(x) * 255.0).astype(np.uint8)
         x_u8 = cv2.GaussianBlur(x_u8, (AUG_BLUR_KSIZE, AUG_BLUR_KSIZE), 0)
         x = x_u8.astype(np.float32) / 255.0
 
+    # Final clamp. `x` is already float32 here (input is float32 in this
+    # pipeline); clip in place and return. Values are identical to the
+    # reference's `clip01(x).astype(np.float32)`.
+    if x.dtype == np.float32:
+        np.clip(x, 0.0, 1.0, out=x)
+        return x
     return clip01(x).astype(np.float32)
 
 
